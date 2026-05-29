@@ -1,0 +1,366 @@
+resource "azurerm_network_interface" "master" {
+  name                = "${var.master_vm}-nic"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  ip_configuration {
+    name                          = "internal"
+    subnet_id                     = local.public_subnet_id
+    private_ip_address_allocation = "Dynamic"
+    public_ip_address_id = azurerm_public_ip.master.id
+  }
+}
+resource "azurerm_network_interface_security_group_association" "master" {
+  network_interface_id = azurerm_network_interface.master.id
+  network_security_group_id = local.master_sg_id
+
+}
+resource "azurerm_public_ip" "master" {
+  name = "${var.master_vm}-ip"
+  location = var.location
+  resource_group_name = var.resource_group_name
+  allocation_method = "Static"
+  sku = "Standard"
+}
+
+resource "azurerm_linux_virtual_machine" "master" {
+  name = var.master_vm
+  location = var.location
+  resource_group_name = var.resource_group_name
+  size = "Standard_D2s_v3"
+  admin_username = var.admin_username
+  network_interface_ids = [
+    azurerm_network_interface.master.id
+  ]
+  disable_password_authentication = true
+  admin_ssh_key {
+    username = var.admin_username
+    public_key = local.ssh_public_key
+  }
+  os_disk {
+    caching = "ReadWrite"
+    storage_account_type = "Standard_LRS"
+  }
+  source_image_reference {
+    publisher = "almalinux"
+    offer = "almalinux-x86_64"
+    sku = "9-gen2"
+    version = "latest"
+  }
+}
+
+resource "null_resource" "master_setup" {
+
+  depends_on = [
+    azurerm_linux_virtual_machine.master
+  ]
+
+  connection {
+
+    type        = "ssh"
+    host        = azurerm_public_ip.master.ip_address
+    user        = var.admin_username
+    private_key = file("C:/Users/vivek/.ssh/id_rsa")
+
+    timeout = "15m"
+  }
+provisioner "remote-exec" {
+
+  inline = [
+
+    "sudo dnf update -y",
+
+    "sudo dnf install -y java-21-openjdk java-21-openjdk-devel git openssh-server wget curl",
+
+    "sudo tee /etc/yum.repos.d/jenkins.repo > /dev/null <<EOF\n[jenkins]\nname=Jenkins-stable\nbaseurl=https://pkg.jenkins.io/redhat-stable\ngpgcheck=0\nenabled=1\nEOF",
+
+    "sudo dnf clean all",
+
+    "sudo dnf install -y jenkins",
+
+    "echo 'JENKINS_JAVA_OPTIONS=\"-Djenkins.install.runSetupWizard=false\"' | sudo tee -a /etc/sysconfig/jenkins",
+
+    "sudo mkdir -p /var/lib/jenkins/init.groovy.d",
+
+    "sudo mkdir -p /var/lib/jenkins/.ssh",
+
+    # Generate Jenkins SSH key if missing
+    "if [ ! -f /var/lib/jenkins/.ssh/id_rsa ]; then sudo ssh-keygen -t rsa -b 4096 -N '' -f /var/lib/jenkins/.ssh/id_rsa; fi",
+
+    "sudo chown -R jenkins:jenkins /var/lib/jenkins/.ssh",
+
+    "sudo chmod 700 /var/lib/jenkins/.ssh",
+
+    "sudo chmod 600 /var/lib/jenkins/.ssh/id_rsa",
+
+    "sudo chmod 644 /var/lib/jenkins/.ssh/id_rsa.pub",
+
+    # Admin user
+    "sudo bash -c 'cat > /var/lib/jenkins/init.groovy.d/basic-security.groovy <<\"EOF\"\nimport jenkins.model.*\nimport hudson.security.*\n\ndef instance = Jenkins.get()\n\ndef realm = new HudsonPrivateSecurityRealm(false)\n\nrealm.createAccount(\"admin\",\"Admin123@\")\n\ninstance.setSecurityRealm(realm)\n\ndef strategy = new FullControlOnceLoggedInAuthorizationStrategy()\nstrategy.setAllowAnonymousRead(false)\ninstance.setAuthorizationStrategy(strategy)\ninstance.save()\nEOF'",
+
+    # Credentials
+    "sudo bash -c 'cat > /var/lib/jenkins/init.groovy.d/credentials.groovy <<\"EOF\"\nimport jenkins.model.*\nimport com.cloudbees.plugins.credentials.*\nimport com.cloudbees.plugins.credentials.domains.*\nimport com.cloudbees.jenkins.plugins.sshcredentials.impl.*\n\ndef store=Jenkins.instance.getExtensionList(\"com.cloudbees.plugins.credentials.SystemCredentialsProvider\")[0].getStore()\n\ndef key=new BasicSSHUserPrivateKey(CredentialsScope.GLOBAL,\"agent-ssh\",\"${var.admin_username}\",new BasicSSHUserPrivateKey.DirectEntryPrivateKeySource(new File(\"/var/lib/jenkins/.ssh/id_rsa\").text),\"\",\"Agent SSH\")\n\nstore.addCredentials(Domain.global(),key)\nEOF'",
+
+    # Agent creation
+    "sudo bash -c 'cat > /var/lib/jenkins/init.groovy.d/create-agent.groovy <<\"EOF\"\nimport jenkins.model.*\nimport hudson.plugins.sshslaves.*\nimport hudson.slaves.*\n\nString ip=\"${azurerm_network_interface.agent.private_ip_address}\"\n\ndef j=Jenkins.get()\n\ndef launcher=new SSHLauncher(ip,22,\"agent-ssh\")\n\ndef node=new DumbSlave(\"agent-1\",\"terraform-agent\",\"/home/${var.admin_username}/Jenkins\",\"1\",Node.Mode.NORMAL,\"linux\",launcher,new RetentionStrategy.Always(),new LinkedList())\n\nj.addNode(node)\nj.save()\nEOF'",
+
+    # Plugins list
+    "sudo tee /tmp/plugins.txt > /dev/null <<EOF\ngit\nworkflow-aggregator\nssh-slaves\nterraform\ndocker-workflow\npipeline-stage-view\ncredentials-binding\nworkspace-cleanup\nbuild-timeout\ntimestamper\nansicolor\nkubernetes\ngithub\nEOF",
+
+    # Plugin manager install
+    "curl -L https://github.com/jenkinsci/plugin-installation-manager-tool/releases/latest/download/jenkins-plugin-manager.jar -o /tmp/jenkins-plugin-manager.jar",
+
+    "sudo java -jar /tmp/jenkins-plugin-manager.jar --plugin-download-directory /var/lib/jenkins/plugins --plugin-file /tmp/plugins.txt",
+
+    "sudo chown -R jenkins:jenkins /var/lib/jenkins",
+
+    "sudo systemctl daemon-reload",
+
+    "sudo systemctl enable jenkins",
+
+    "sudo systemctl restart jenkins",
+
+    "sleep 90",
+
+    "sudo systemctl status jenkins --no-pager"
+
+  ]
+}
+}
+
+# Agent 
+
+
+resource "azurerm_network_interface" "agent" {
+  name                = "${var.agent_vm}-nic"
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  ip_configuration {
+    name = "internal"
+    subnet_id = local.private_subnet_id
+    private_ip_address_allocation = "Dynamic"
+  }
+}
+resource "azurerm_network_interface_security_group_association" "agent" {
+  network_interface_id = azurerm_network_interface.agent.id
+  network_security_group_id = local.agent_sg_id
+}
+resource "azurerm_linux_virtual_machine" "agent" {
+  name                = var.agent_vm
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  size                = "Standard_D2s_v3"
+  admin_username      = var.admin_username
+  network_interface_ids = [
+    azurerm_network_interface.agent.id
+  ]
+  disable_password_authentication = true
+  admin_ssh_key {
+    username = var.admin_username
+    public_key = local.ssh_public_key
+  }
+  os_disk {
+    caching = "ReadWrite"
+    storage_account_type = "Standard_LRS"
+  }
+  source_image_reference {
+    publisher = "almalinux"
+    offer     = "almalinux-x86_64"
+    sku       = "9-gen2"
+    version   = "latest"
+  }
+}
+
+resource "null_resource" "agent_setup" {
+
+  depends_on = [
+    null_resource.master_setup,
+    azurerm_linux_virtual_machine.agent
+  ]
+
+  connection {
+    type = "ssh"
+    host = azurerm_public_ip.master.ip_address
+    user = var.admin_username
+    private_key = file("C:/Users/vivek/.ssh/id_rsa")
+  }
+  provisioner "file" {
+    source = "C:/Users/vivek/.ssh/id_rsa"
+    destination = "/home/${var.admin_username}/id_rsa"
+  }
+  provisioner "remote-exec" {
+    inline = [
+      "chmod 600 ~/id_rsa",
+      "mkdir -p ~/.ssh",
+      "ssh-keyscan ${azurerm_network_interface.agent.private_ip_address} >> ~/.ssh/known_hosts",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'sudo dnf update -y'",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'sudo dnf install java-21-openjdk java-21-openjdk-devel -y'",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'sudo dnf install git -y'",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'sudo dnf install openssh-server -y'",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'sudo systemctl enable sshd'",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'sudo systemctl start sshd'",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'mkdir -p /home/${var.admin_username}/Jenkins'",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'chmod 755 /home/${var.admin_username}/Jenkins'",
+      "ssh -i ~/id_rsa ${var.admin_username}@${azurerm_network_interface.agent.private_ip_address} 'sudo chown -R ${var.admin_username}:${var.admin_username} /home/${var.admin_username}/Jenkins'"
+    ]
+  }
+}
+
+
+
+# resource "azurerm_public_ip" "jenkins_master" {
+#   name                = "${var.vm_name_0}-publicip"
+#   location            = var.location
+#   resource_group_name = var.resource_group_name
+#   allocation_method = "Static"
+# }
+
+# resource "azurerm_network_interface" "jenkins_master" {
+#   name                = "${var.vm_name_0}-nic"
+#   location            = var.location
+#   resource_group_name = var.resource_group_name
+#   ip_configuration {
+#     name                          = "internal"
+#     subnet_id                     = var.subnet_id
+#     private_ip_address_allocation = "Dynamic"
+#     public_ip_address_id = azurerm_public_ip.jenkins_master.id
+#   }
+# }
+# resource "azurerm_network_interface_security_group_association" "jenkins_master" {
+#   network_interface_id      = azurerm_network_interface.jenkins_master.id
+#   network_security_group_id = var.network_security_group_id_Master
+# }
+
+# resource "azurerm_linux_virtual_machine" "jenkins_master" {
+#   name                = var.vm_name_0
+#   resource_group_name = var.resource_group_name
+#   location            = var.location
+#   size = "Standard_D2s_v3"
+#   admin_username = var.admin_username
+#   network_interface_ids = [
+#     azurerm_network_interface.jenkins_master.id
+#   ]
+#   disable_password_authentication = true
+#   admin_ssh_key {
+#     username = var.admin_username
+#     public_key = var.ssh_public_key
+#   }
+#   os_disk {
+#     caching = "ReadWrite"
+#     storage_account_type = "Standard_LRS"
+#   }
+#   source_image_reference {
+#     publisher = "almalinux"
+#     offer = "almalinux-x86_64"
+#     sku = "9-gen2"
+#     version = "latest"
+#   }
+# }
+
+# resource "null_resource" "jenkins_install" {
+
+#   depends_on = [
+#     azurerm_linux_virtual_machine.jenkins_master
+#   ]
+
+#   connection {
+#     type = "ssh"
+#     host = azurerm_public_ip.jenkins_master.ip_address
+#     user = var.admin_username
+#     private_key = file("C:/Users/vivek/.ssh/id_rsa")
+#     timeout = "10m"
+#   }
+
+#   provisioner "remote-exec" {
+
+#     inline = [
+#       "sudo dnf update -y",
+#       "sudo dnf install java-21-openjdk java-21-openjdk-devel -y",
+#       "sudo tee /etc/yum.repos.d/jenkins.repo > /dev/null <<EOF\n[jenkins]\nname=Jenkins-stable\nbaseurl=https://pkg.jenkins.io/redhat-stable\ngpgcheck=0\nenabled=1\nEOF",
+#       "sudo dnf clean all",
+#       "sudo dnf install jenkins -y",
+#       "sudo mkdir -p /var/lib/jenkins/init.groovy.d",
+#       "echo 'import jenkins.model.*\nimport hudson.security.*\n\ndef instance = Jenkins.getInstance()\n\ndef hudsonRealm = new HudsonPrivateSecurityRealm(false)\nhudsonRealm.createAccount(\"admin\",\"Admin123@\")\ninstance.setSecurityRealm(hudsonRealm)\n\ndef strategy = new FullControlOnceLoggedInAuthorizationStrategy()\ninstance.setAuthorizationStrategy(strategy)\ninstance.save()' | sudo tee /var/lib/jenkins/init.groovy.d/basic-security.groovy",
+#       "sudo systemctl daemon-reload",
+#       "sudo systemctl enable jenkins",
+#       "sudo systemctl start jenkins",
+#       "sleep 60",
+#       "sudo systemctl restart jenkins"
+#     ]
+#   }
+# }
+
+# ####################################################
+# # JENKINS SLAVE
+# ####################################################
+
+# resource "azurerm_network_interface" "jenkins_slave" {
+#   name = "${var.vm_name_1}-nic"
+#   location = var.location
+#   resource_group_name = var.resource_group_name
+#   ip_configuration {
+#     name = "internal"
+#     subnet_id = var.subnet_id
+#     private_ip_address_allocation = "Dynamic"
+#   }
+# }
+
+# resource "azurerm_network_interface_security_group_association" "jenkins_slave" {
+#   network_interface_id = azurerm_network_interface.jenkins_slave.id
+#   network_security_group_id = var.network_security_group_id_Slave
+# }
+
+# resource "azurerm_linux_virtual_machine" "jenkins_slave" {
+#   name = var.vm_name_1
+#   resource_group_name = var.resource_group_name
+#   location = var.location
+#   size = "Standard_D2s_v3"
+#   admin_username = var.admin_username
+#   network_interface_ids = [
+#     azurerm_network_interface.jenkins_slave.id
+#   ]
+#   disable_password_authentication = true
+#   admin_ssh_key {
+#     username = var.admin_username
+#     public_key = var.ssh_public_key
+#   }
+#   os_disk {
+#     caching = "ReadWrite"
+#     storage_account_type = "Standard_LRS"
+#   }
+#   source_image_reference {
+#     publisher = "almalinux"
+#     offer = "almalinux-x86_64"
+#     sku = "9-gen2"
+#     version = "latest"
+#   }
+# }
+
+# # resource "null_resource" "jenkins_setup" {
+
+# #   depends_on = [
+# #     azurerm_linux_virtual_machine.jenkins_slave
+# #   ]
+
+# #   connection {
+# #     type = "ssh"
+# #     host = azurerm_linux_virtual_machine.jenkins_slave.ip_address
+# #     user = var.admin_username
+# #     private_key = file("C:/Users/vivek/.ssh/id_rsa")
+# #     timeout = "10m"
+# #   }
+
+# #   provisioner "remote-exec" {
+
+# #     inline = [
+# #       "sudo dnf update -y",
+# #       "sudo dnf install java-21-openjdk java-21-openjdk-devel -y",
+# #       "sudo dnf install git -y",
+# #       "git --version",
+# #       "sudo systemctl status sshd",
+# #       "sudo dnf install openssh-server -y",
+# #       "sudo systemctl enable sshd",
+# #       "sudo systemctl start sshd",
+# #       "mkdir -p /home/azureuser/Jenkins",
+# #     ]
+# #   }
+# # }

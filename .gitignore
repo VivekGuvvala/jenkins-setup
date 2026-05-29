@@ -1,0 +1,13 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+
+# Secrets
+*.tfvars
+*.auto.tfvars
+
+# OS
+.DS_Store
+Thumbs.db
